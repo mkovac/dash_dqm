@@ -27,7 +27,6 @@ Full documentation: `docs/ecal_logdb.tex` (built as `docs/ecal_logdb.pdf`).
 | `make_fake_db.py`, `make_fake_pedestal.py` | Build a fake SQLite database (`fake_test.db`) for local tests. |
 | `sample_messages/` | Real BCP messages, used as templates by `make_fake_db.py`. |
 | `dqm_data/` | Per-run DQM summary files (JSON) read by the DQM view. |
-| `show_entries.py` | Read-only script that prints stored entries. |
 | `scan_ecal_db.py` | Read-only scan of every table in the schema: structure, row counts, newest rows, optional CSV dump. |
 
 ## Folder structure
@@ -35,7 +34,7 @@ Full documentation: `docs/ecal_logdb.tex` (built as `docs/ecal_logdb.pdf`).
 ```
 .
 ├── README.md  requirements.txt  .gitignore
-├── mqttClientOracle.py  logmsgHandler.py  message_handlers.py  show_entries.py   logger
+├── mqttClientOracle.py  logmsgHandler.py  message_handlers.py   logger
 ├── logdb.py                                       table definitions
 ├── scan_ecal_db.py                                read-only scan of the whole database
 ├── dash_display.py                                dashboard base
@@ -185,17 +184,12 @@ python dash_display_indigo.py -f fake_test.db
 
 ## 8. Inspect the database
 
-```bash
-python show_entries.py           # all entries, newest first
-python show_entries.py 344       # only run 344
-python show_entries.py > entries.txt
-```
-
-To see every table of the schema (including the CERN detector and configuration tables), with columns, keys, row counts and the newest rows:
+`scan_ecal_db.py` shows every table of the schema (including the CERN detector and configuration tables), with columns, keys, row counts and the newest rows:
 
 ```bash
 python scan_ecal_db.py                    # all tables, newest 20 rows each
 python scan_ecal_db.py run_info -n 0      # one table, all rows
+python scan_ecal_db.py ecal_logger_entries -n 0 -w 0 > entries.txt   # all stored entries, full results, newest first
 python scan_ecal_db.py -s                 # structure only
 python scan_ecal_db.py --csv dump/        # also write every row to dump/<table>.csv
 python scan_ecal_db.py --url sqlite:///fake_test.db   # any SQLAlchemy URL instead of Oracle
