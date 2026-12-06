@@ -2,7 +2,23 @@ venv/
 __pycache__/
 *.pyc
 *.db
+!fake_test.db
 *.log
 entries.txt
 entries.csv
+dump/
 nanomq/
+
+# macOS
+.DS_Store
+
+# LaTeX build files
+*.aux
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# local secrets, if you ever use one
+.env
