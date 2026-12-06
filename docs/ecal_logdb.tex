@@ -89,6 +89,9 @@ that is run.
   \tbl{README.md}            & Setup and run instructions \\
   \tbl{requirements.txt}     & Python packages (\texttt{pip install -r requirements.txt}); dash and dash-ag-grid pinned \\
   \tbl{.gitignore}           & Files kept out of git; \tbl{fake_test.db} is kept in \\
+  \tbl{mqttClientOracle.py}  & Logger: subscribes to \texttt{runs/\#} and \texttt{control/\#}, queues messages \\
+  \tbl{logmsgHandler.py}     & Logger: checks messages and writes them to the database (Section~\ref{sec:message-storage}) \\
+  \tbl{message_handlers.py}  & Logger: per-function processing of each result \\
   \tbl{logdb.py}             & Logger schema (run logger and geometry tables) \\
   \tbl{dqm_tables.py}        & DQM tables (prototype), on the same SQLAlchemy \texttt{Base} \\
   \tbl{scan_ecal_db.py}      & Read-only scan of every table in the database: columns, keys, row counts, newest rows; \texttt{-s} structure only, \texttt{--csv} dumps all rows (Section~\ref{sec:cern-tables}) \\
@@ -112,6 +115,40 @@ that is run.
   \tbl{docs/figures/}        & Dashboard pictures of this document; \tbl{docs/make_dashboard_figures.py} regenerates them \\
   \bottomrule
 \end{tabularx}
+
+\subsection*{Setup}
+
+On lxplus, or another AlmaLinux~9 machine with CVMFS, the Key4hep stack
+provides the compiler, CMake, Ninja and Python. The Python packages go in a
+virtual environment, created once:
+\begin{lstlisting}
+source /cvmfs/sw.hsf.org/key4hep/setup.sh
+python -m venv venv && source venv/bin/activate
+python -m pip install -r requirements.txt     # dash 4.5.2 and dash-ag-grid 35.3.0 pinned
+\end{lstlisting}
+Every new shell repeats the two \texttt{source} lines. Reading Oracle (the
+dashboard's \texttt{-o}, the logger) uses \texttt{oracledb} in thick mode,
+which needs Oracle Instant Client on the machine; the check is
+\begin{lstlisting}
+python -c "import oracledb; oracledb.init_oracle_client(); print('Instant Client OK')"
+\end{lstlisting}
+The password of \texttt{ecal\_p2ug\_conf\_dev} is read from
+\texttt{ECAL\_DB\_PASSWORD} or prompted for; it is never stored in a file.
+
+Only the logger needs the MQTT broker (Section~\ref{sec:broker}), NanoMQ,
+built from source (about 120\,MB for the broker and library, 700\,MB with
+external modules) and run in the background on port 1883:
+\begin{lstlisting}
+git clone https://github.com/nanomq/nanomq && cd nanomq
+git submodule update --init --recursive --depth 1
+mkdir build && cd build && cmake -G Ninja .. && ninja
+cd nanomq && nohup ./nanomq start > nanomq.log 2>&1 &
+python mqttClientOracle.py [--host <broker host>]   # the logger
+\end{lstlisting}
+On lxplus each login may land on a different node, so the broker's
+\texttt{hostname} must be noted. The logger ends its start-up with
+\texttt{Ready} and two \texttt{Broker granted QoS 0} lines; a message
+containing \texttt{stop} on a \texttt{control/...} topic shuts it down.
 
 % ====================================================================
 \section{Introduction for database beginners}\label{sec:intro}
@@ -1039,6 +1076,8 @@ the database. It is split into a base and skins:
   \item \tbl{dash_display_drawer.py}: the details in a side drawer, with
         the same look as Indigo (Section~\ref{sec:ui}).
   \item \tbl{dash_display_lcars.py}: an LCARS-style skin.
+  \item \tbl{dash_display_original.py}: the original single-file dashboard,
+        kept unchanged as a reference (not a skin).
 \end{itemize}
 A skin imports only the base, never another skin, so each can be changed or
 removed on its own. It has its own style and layout and calls
@@ -1053,6 +1092,10 @@ python3 dash_display_indigo.py -o                      # Oracle (password from E
 python3 dash_display_indigo.py -f fake_test.db -p 8060 # other port (default 8050)
 python3 dash_display_indigo.py -f my.db --dqm-dir dqm_data  # folder with the DQM summary files
 \end{lstlisting}
+The dashboard serves on \texttt{http://127.0.0.1:<port>/} of the machine it
+runs on. From a laptop it is reached through an SSH tunnel,
+\texttt{ssh -L 8050:localhost:8050 <user>@<lxplus node>.cern.ch}, and then
+\texttt{http://localhost:8050}.
 
 \subsection{Tables read}
 \begin{itemize}
