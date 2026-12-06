@@ -1,0 +1,30 @@
+{
+   "location":"p5",
+   "msg_id":"BCP1",
+   "results":[
+      {
+         "func_name":"launchprbstest",
+         "result":{
+            "towers":{
+               "1":{
+                  "links":{
+                     "0":{"endTime":1784729746795747918, "errors":0},
+                     "1":{"endTime":1784729746996438067, "errors":0},
+                     "2":{"endTime":1784729747197119945, "errors":0},
+                     "3":{"endTime":1784729747397732528, "errors":0}
+                  }
+               }
+            }
+         },
+         "timestamp":1784729747
+      }
+   ],
+   "run_number":261,
+   "sm_id":1,
+   "test_id":"launchprbstest",
+   "tgid":"test_tt",
+   "timestamp":1784729733,
+   "towers":[
+      1
+   ]
+}

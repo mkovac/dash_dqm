@@ -1,0 +1,26 @@
+{
+   "location":"p5",
+   "msg_id":"BCP1",
+   "results":[
+      {
+         "func_name":"calibrateadcs",
+         "result":{
+            "1":"success"
+         },
+         "timestamp":1784729658
+      },
+      {
+         "func_name":"optimize_ped_rogue",
+         "result":"DONE",
+         "timestamp":1784729693
+      }
+   ],
+   "run_number":261,
+   "sm_id":1,
+   "test_id":"optimizepedestals",
+   "tgid":"test_tt",
+   "timestamp":1784729653,
+   "towers":[
+      1
+   ]
+}

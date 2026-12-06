@@ -11,10 +11,9 @@ import sqlalchemy
 from sqlalchemy import create_engine
 import oracledb
 import getpass
-oracledb.init_oracle_client()
 
 parser = argparse.ArgumentParser('Dash Display Test for Rundbv2')
-parser.add_argument('-f', '--db', default='junk.db', type=str, help='SQLite Database file')
+parser.add_argument('-f', '--db', default='fake_test.db', type=str, help='SQLite Database file')
 parser.add_argument('-o', '--oracle', action='store_true', help='Connect to Oracle Database')
 
 args = parser.parse_args() 

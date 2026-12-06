@@ -1,0 +1,12 @@
+# Dashboard (versions tested together)
+dash==4.5.2
+dash-ag-grid==35.3.0
+plotly>=6
+
+# Database
+SQLAlchemy>=2.0
+oracledb>=2.0
+
+# Logger
+Flask>=3.0
+paho-mqtt

@@ -1,0 +1,21 @@
+{
+   "location":"p5",
+   "msg_id":"BCP1",
+   "results":[
+      {
+         "func_name":"resetvfes",
+         "result":{
+            "1":"success"
+         },
+         "timestamp":1784729444
+      }
+   ],
+   "run_number":261,
+   "sm_id":1,
+   "test_id":"resetvfes",
+   "tgid":"test_tt",
+   "timestamp":1784729444,
+   "towers":[
+      1
+   ]
+}

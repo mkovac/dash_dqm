@@ -1,0 +1,1694 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small, breaklines=true, columns=fullflexible,
+        frame=single, framerule=0.3pt, rulecolor=\color{gray}}
+
+% JSON listings (message format)
+\lstdefinelanguage{json}{
+  basicstyle=\ttfamily\footnotesize,
+  showstringspaces=false,
+  breaklines=true,
+  string=[s]{"}{"},
+  stringstyle=\color{teal!70!black},
+  morecomment=[l]{//},
+  literate={:}{{{\color{gray}:}}}1 {,}{{{\color{gray},}}}1
+}
+
+% Table / column / file names
+\newcommand{\tbl}[1]{\texttt{\detokenize{#1}}}
+% Keep a table heading on the same page as its table
+\newcommand{\tblhead}[1]{\needspace{10\baselineskip}\subsubsection*{\tbl{#1}}}
+
+\title{ECAL Run Logger: Database and Tools}
+\author{}
+\date{Last updated: \today}
+
+\setlength{\emergencystretch}{3em}
+\begin{document}
+\maketitle
+\tableofcontents
+
+% ====================================================================
+\section{Overview}
+
+The ECAL run logger stores the results of tests run on ECAL supermodules.
+The database schema is defined with SQLAlchemy in the Python module
+\texttt{logdb}. Each model class maps to one database table through its
+\texttt{\_\_tablename\_\_}. The same schema is used for two back ends:
+
+\begin{itemize}
+  \item \textbf{SQLite}: a local file (for example \texttt{junk.db} or
+        \texttt{fake\_test.db}), for development and testing;
+  \item \textbf{Oracle}: the CERN \texttt{int2r\_lb.cern.ch} service
+        (host \texttt{int2r-s.cern.ch}, port 10121), account
+        \texttt{ecal\_p2ug\_conf\_dev}.
+\end{itemize}
+
+Section~\ref{sec:intro} introduces databases for readers new to them.
+This document then describes the database (Section~\ref{sec:db}), the path
+of a test result from the BCP through the MQTT broker to the dashboard
+(Section~\ref{sec:chain}), how the logger stores test messages in it (Section~\ref{sec:message-storage}), the dashboard
+that reads it (Section~\ref{sec:dash}), the prototype data-quality
+monitoring (DQM) for calibration runs (Section~\ref{sec:dqm}), the tools that
+make test data (Section~\ref{sec:fake}) and the known issues
+(Section~\ref{sec:issues}).
+
+\subsection*{Files}
+
+All files are in the \texttt{DQM} folder; this document and its figures are
+in \texttt{DQM/docs}. The folder is kept in a private GitHub repository
+together with the logger (\tbl{mqttClientOracle.py}, \tbl{logmsgHandler.py},
+\tbl{message_handlers.py}, \tbl{show_entries.py}); it is private because the
+code names the INT2R database host. The Python files stay in the top folder on
+purpose: they import each other by name (\texttt{from logdb import *},
+\texttt{import dash\_display}), which works only from the folder of the script
+that is run.
+
+\noindent\begin{tabularx}{\textwidth}{lX}
+  \toprule
+  File & Content \\
+  \midrule
+  \tbl{README.md}            & Setup and run instructions \\
+  \tbl{requirements.txt}     & Python packages (\texttt{pip install -r requirements.txt}); dash and dash-ag-grid pinned \\
+  \tbl{.gitignore}           & Files kept out of git; \tbl{fake_test.db} is kept in \\
+  \tbl{logdb.py}             & Logger schema (run logger and geometry tables) \\
+  \tbl{dqm_tables.py}        & DQM tables (prototype), on the same SQLAlchemy \texttt{Base} \\
+  \tbl{scan_ecal_db.py}      & Read-only scan of every table in the database: columns, keys, row counts, newest rows; \texttt{-s} structure only, \texttt{--csv} dumps all rows (Section~\ref{sec:cern-tables}) \\
+  \tbl{criteria.py}          & GOOD/BAD criteria for test results \\
+  \tbl{dash_display.py}      & Dashboard base: data, criteria, shared callbacks (no layout or style) \\
+  \tbl{dash_display_indigo.py}& Indigo, the standard dashboard skin \\
+  \tbl{dash_display_lcars.py}& LCARS-style skin \\
+  \tbl{dash_display_drawer.py}& Skin with the details in a side drawer (Section~\ref{sec:ui}) \\
+  \tbl{dash_display_original.py}& The original single-file dashboard, kept as a reference \\
+  \tbl{dqm_config.py}        & DQM settings: geometry, run types, limits \\
+  \tbl{dqm_analysis.py}      & DQM analysis: per-crystal values to verdict and stored results \\
+  \tbl{dqm_view.py}          & DQM panel of the dashboard \\
+  \tbl{make_fake_db.py}      & Creates a fake SQLite database with test runs \\
+  \tbl{make_fake_pedestal.py}& Adds fake pedestal runs and analyses them \\
+  \tbl{fake_test.db}         & The fake database they make (Section~\ref{sec:fake}) \\
+  \tbl{sample_messages/}     & Real BCP messages, one per test \\
+  \tbl{dqm_data/}            & DQM summary files, one per analysed run \\
+  \tbl{docs/ecal_logdb_schema.pdf} & Schema diagram, logger tables (Figure~\ref{fig:erd}) \\
+  \tbl{docs/ecal_logdb_schema_dqm.pdf} & Schema diagram with the DQM tables (Figure~\ref{fig:erd-dqm}) \\
+  \tbl{docs/render_schema.py} & Draws the two schema diagrams from the table definitions in \tbl{logdb.py} and \tbl{dqm_tables.py} \\
+  \tbl{docs/figures/}        & Dashboard pictures of this document; \tbl{docs/make_dashboard_figures.py} regenerates them \\
+  \bottomrule
+\end{tabularx}
+
+% ====================================================================
+\section{Introduction for database beginners}\label{sec:intro}
+
+This section explains the ideas needed to read the rest of the document and
+the schema file \tbl{logdb.py}. Readers who know relational databases can
+skip it.
+
+\subsection{Tables, rows and columns}
+
+A relational database is a set of \emph{tables}, much like the sheets of a
+spreadsheet workbook. Each table holds one kind of thing: runs, test types,
+test results.
+
+\begin{description}[style=nextline]
+  \item[Row] One item, for example one run.
+  \item[Column] One property that every item has, for example the start
+    time of the run.
+  \item[Type] Every column holds one kind of value: a whole number
+    (\texttt{Integer}), short text with a maximum length (\texttt{String(45)}:
+    at most 45 characters), long text (\texttt{Text}), or a date and time
+    (\texttt{TIMESTAMP}).
+\end{description}
+
+\subsection{Keys: how tables are linked}
+
+Each fact is stored only once, and other tables refer to it by a number
+instead of copying it. The name of a test, for example, is stored only in
+the table of tests; every test result stores just the test's id.
+
+\begin{description}[style=nextline]
+  \item[Primary key (PK)] A column whose value is different in every row,
+    like an id number. It identifies exactly one row.
+  \item[Foreign key (FK)] A column that stores the primary key of a row in
+    another table. This is how a test result says ``I belong to run 1234''.
+\end{description}
+
+\noindent Example with made-up rows: the result with \tbl{entry_id} 501
+stores \tbl{test_id} 3 and \tbl{run_number} 1234. Looking up id 3 in the
+table of tests and run 1234 in the table of runs gives its test and its run.
+
+\begin{center}
+\begin{tabular}{cl@{\hspace{2.5em}}cccc}
+  \multicolumn{2}{c}{\tbl{ecal_logger_tests}} &
+  \multicolumn{4}{c}{\tbl{ecal_logger_entries}} \\
+  \cmidrule(r{2em}){1-2}\cmidrule{3-6}
+  \tbl{id} (PK) & \tbl{name} &
+  \tbl{entry_id} (PK) & \tbl{test_id} (FK) & \tbl{run_number} (FK) & \ldots \\
+  \midrule
+  3 & PRBS     & 501 & 3 & 1234 & \\
+  4 & pedestal & 502 & 4 & 1234 & \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Several rows can store the same foreign key (both results above
+belong to run 1234), but each primary key value appears only once. This is
+a \emph{one-to-many} link: one run has many results.
+
+\subsection{SQL and SQLAlchemy}
+
+Databases are queried in \emph{SQL}, for example
+\begin{lstlisting}
+SELECT * FROM run_info WHERE run_number = 1234;
+\end{lstlisting}
+\emph{SQLAlchemy} is a Python library that describes tables as Python
+classes and returns rows as Python objects, so SQL rarely has to be written
+by hand. The same Python code works with SQLite and Oracle. \tbl{logdb.py}
+is such a description.
+
+\subsection{Reading \tbl{logdb.py}}
+
+\paragraph{Imports and settings.} The first lines load the column types,
+\texttt{ForeignKey}, \texttt{relationship} and so on. Some imports are not
+used (\texttt{Boolean}, \texttt{UniqueConstraint}, \texttt{random}), which
+is harmless. \texttt{maxName = 30} limits names to 30 characters.
+
+\paragraph{\texttt{class Base}.} Every table class is built on this base.
+Its \texttt{type\_annotation\_map} stores every Python \texttt{datetime}
+column as a timestamp that includes the time zone.
+
+\paragraph{One class per table.} The pattern is always the same:
+\begin{lstlisting}
+class RunInfo(Base):                 # Python name of the table
+    __tablename__ = 'run_info'       # name in the database
+    run_number: Mapped[int] = mapped_column(primary_key=True)
+    starttime: Mapped[datetime.datetime]
+\end{lstlisting}
+The third line reads: a column \tbl{run_number} holding whole numbers, which
+is the primary key. A line with only a type, like \tbl{starttime}, is also a
+column. The class and table names are listed in Table~\ref{tab:classes}.
+
+\paragraph{Column options.}
+\begin{description}[style=nextline]
+  \item[\texttt{ForeignKey('ecal\_logger\_tests.id')}] The column is a
+    foreign key to that table and column.
+  \item[\texttt{autoincrement='auto'}] The database numbers new rows itself
+    (1, 2, 3, \ldots).
+  \item[\texttt{Optional[str]}, \texttt{nullable=True}] The column may be
+    left empty. Without it a value is required.
+  \item[\texttt{default=datetime.datetime.utcnow}] If no value is given, the
+    current time (UTC) is filled in.
+\end{description}
+
+\paragraph{Relationships.} In \texttt{Entry}:
+\begin{lstlisting}
+test_id: Mapped[int] = mapped_column(ForeignKey('ecal_logger_tests.id'))
+test: Mapped["Test"] = relationship(back_populates='run')
+\end{lstlisting}
+The first line is a real column: the stored link. The second line adds
+\emph{no} column. It is a Python shortcut: \texttt{entry.test} fetches the
+whole test row by looking up \tbl{test_id}, so \texttt{entry.test.name}
+gives the test's name. \texttt{back\_populates} names the matching shortcut
+in the other class. In the same way \texttt{entry.run\_info} gives the run,
+and \texttt{run.entries} gives the list of all results of a run.
+
+\paragraph{Commented-out code.} An older version of \texttt{Entry} is kept
+as comments (lines starting with \texttt{\#}). Python ignores it.
+
+\paragraph{Creating an empty database.} Running \texttt{python3 logdb.py}
+creates \tbl{junk.db} with all tables and no data (\texttt{create\_all}).
+With \texttt{echo=True} it prints the SQL it sends, which shows what each
+class turns into.
+
+\subsection{How the tables fit together}
+
+One kind of test (\texttt{Test}) is performed many times; each time is an
+\texttt{Entry}. Each entry belongs to one run (\texttt{RunInfo}), and each
+run used one configuration (\texttt{RunKey}). The geometry tables
+(\texttt{Supermodule}, \texttt{Tower}, \texttt{TowerMapping}) stand apart.
+Figure~\ref{fig:erd} shows these links.
+
+\subsection{Looking at the data}
+
+A SQLite file such as \tbl{fake_test.db} can be opened with DB Browser for
+SQLite (\url{https://sqlitebrowser.org}). Its tables can be browsed like a
+spreadsheet, and the ids can be followed by hand from one table to another.
+
+% ====================================================================
+\section{Database}\label{sec:db}
+
+\subsection{Keys}
+
+\begin{description}[style=nextline]
+  \item[Primary key (PK)] The column, or combination of columns, that
+    uniquely identifies a row. It must be unique and cannot be empty.
+  \item[Foreign key (FK)] A column that stores the primary key of a row in
+    another table, linking (``pointing'') the two rows. The database rejects
+    an FK value that does not exist in the target table. Oracle always
+    enforces this; SQLite does so only when \texttt{PRAGMA foreign\_keys=ON}
+    is set on the writing connection.
+\end{description}
+
+\subsection{Schema}
+
+Figure~\ref{fig:erd} shows the logger tables and their links. The schema has
+three parts: the \emph{run logger} tables, the \emph{detector geometry}
+tables and the prototype \emph{DQM} tables. The geometry tables are not
+linked to the others. The DQM tables (Section~\ref{sec:dqmtables}) point to
+\tbl{run_info}; they are left out of Figure~\ref{fig:erd}, which shows the
+logger schema as in production, and drawn together with it in
+Figure~\ref{fig:erd-dqm}.
+
+Both figures are generated, not drawn by hand: \tbl{docs/render_schema.py}
+reads the tables, columns, types, primary and foreign keys and links from the
+SQLAlchemy classes in \tbl{logdb.py} and \tbl{dqm_tables.py}, writes them as a
+Mermaid ER diagram and prints it to PDF with headless Google Chrome, so the
+figures always match the code. Only the drawing order is set in the script.
+The links carry no labels; the FK marks and the line ends say what they are.
+After a table changes, run
+\texttt{python3 docs/render\_schema.py} on a Mac with Chrome and internet access
+(Mermaid is loaded from the web) and commit the two PDFs.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{ecal_logdb_schema.pdf}
+  \caption{Entity--relationship diagram of the \texttt{logdb} schema. A line
+    joins a foreign key to the table it points to; the forked end is the
+    ``many'' side. The DQM tables are not shown; see Figure~\ref{fig:erd-dqm}.}
+  \label{fig:erd}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{ecal_logdb_schema_dqm.pdf}
+  \caption{The schema of Figure~\ref{fig:erd} with the prototype DQM tables
+    of \tbl{dqm_tables.py} (Section~\ref{sec:dqmtables}): the schema of
+    \tbl{fake_test.db}.
+    \tbl{ecal_dqm_results} has at most one row per run, \tbl{ecal_dqm_bad_channels}
+    any number; \tbl{ecal_channel_status} is linked by supermodule name only,
+    not by a foreign key.}
+  \label{fig:erd-dqm}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Python classes and database tables.}
+  \label{tab:classes}
+  \begin{tabular}{llll}
+    \toprule
+    Class & Table & Part & Module \\
+    \midrule
+    \texttt{RunInfo}       & \tbl{run_info}                 & run logger & \tbl{logdb} \\
+    \texttt{RunKey}        & \tbl{run_keys}                 & run logger & \tbl{logdb} \\
+    \texttt{Entry}         & \tbl{ecal_logger_entries}      & run logger & \tbl{logdb} \\
+    \texttt{Test}          & \tbl{ecal_logger_tests}        & run logger & \tbl{logdb} \\
+    \texttt{BadMessage}    & \tbl{ecal_logger_bad_messages} & run logger & \tbl{logdb} \\
+    \texttt{Supermodule}   & \tbl{supermodules}             & geometry   & \tbl{logdb} \\
+    \texttt{Tower}         & \tbl{towers}                   & geometry   & \tbl{logdb} \\
+    \texttt{TowerMapping}  & \tbl{sm_tower_mapping}         & geometry   & \tbl{logdb} \\
+    \texttt{ChannelStatus} & \tbl{ecal_channel_status}      & DQM        & \tbl{dqm_tables} \\
+    \texttt{DqmResult}     & \tbl{ecal_dqm_results}         & DQM        & \tbl{dqm_tables} \\
+    \texttt{DqmBadChannel} & \tbl{ecal_dqm_bad_channels}    & DQM        & \tbl{dqm_tables} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Run logger tables}
+
+\tblhead{run_info}
+One row per run. All columns describe that run. The logger does not create
+these rows; they must exist before entries for the run arrive.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{run_number}    & int, PK         & Run number \\
+  \tbl{run_key_id}    & int, FK         & Configuration, points to \tbl{run_keys} (no FK at CERN) \\
+  \tbl{id_daq_config} & int             & DAQ configuration id (also in \tbl{run_keys}) \\
+  \tbl{sm}            & string(255)     & Supermodule tested; free text, not linked to \tbl{supermodules} \\
+  \tbl{location}      & string(45)      & Test location (e.g.\ \texttt{p5}, \texttt{904}); free text \\
+  \tbl{starttime}     & timestamp       & Start of the run \\
+  \tbl{endtime}       & timestamp       & End of the run; required in \tbl{logdb.py}, may be empty at CERN \\
+  \bottomrule
+\end{tabularx}
+
+\tblhead{run_keys}
+Run configurations. Each run points to one run key. The \tbl{tag} is used as
+the \emph{run type}: the dashboard treats a run whose tag is a DQM run type
+(e.g.\ \texttt{pedestal}) as a calibration run, and every other run as a
+test run.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{run_key_id}    & int, PK     & Run key id \\
+  \tbl{tag}           & string(45)  & Configuration name; the run type \\
+  \tbl{sequence}      & text        & Run sequence \\
+  \tbl{id_daq_config} & int         & DAQ configuration id \\
+  \tbl{db_time}       & timestamp   & Time written to the database \\
+  \bottomrule
+\end{tabularx}
+
+\tblhead{ecal_logger_entries}
+One row per function result received during a run. The logger stores one
+entry per item in a message's results list, with
+\tbl{result} \texttt{= json.dumps(result)}. One test can run several
+functions (for example \texttt{optimizepedestals} runs \texttt{calibrateadcs}
+and \texttt{optimize\_ped\_rogue}); each is stored as its own entry.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{entry_id}       & int, PK  & Entry id, numbered automatically; no other table refers to it \\
+  \tbl{run_number}     & int, FK  & Run the entry belongs to, points to \tbl{run_info} \\
+  \tbl{test_id}        & int, FK  & Test type, points to \tbl{ecal_logger_tests} \\
+  \tbl{func_name}      & string(30) & Python function that produced the result \\
+  \tbl{result}         & text     & Raw result: JSON or a Python dict (e.g.\ PRBS per tower and link) \\
+  \tbl{test_timestamp} & int      & Unix timestamp of the function, as sent (seconds in the samples; the dashboard also accepts finer units) \\
+  \bottomrule
+\end{tabularx}
+
+\medskip
+Connections: directly to \tbl{run_info} and \tbl{ecal_logger_tests};
+indirectly to \tbl{run_keys} through \tbl{run_info}. No table points to it.
+The tower and link numbers inside \tbl{result} are plain text and are not
+linked to \tbl{towers}. The tower numbers are probably counted per BCP board
+(\tbl{tower_num_bcp}) rather than per supermodule; this is still to be
+confirmed (Section~\ref{sec:issues}).
+
+\tblhead{ecal_logger_tests}
+The list of test types. Many entries point to one test.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{id}          & int, PK    & Test id \\
+  \tbl{name}        & string(30) & Test name \\
+  \tbl{description} & text       & Description \\
+  \bottomrule
+\end{tabularx}
+
+\tblhead{ecal_logger_bad_messages}
+Messages the logger received but could not store. Not linked to any table.
+Databases created before this table was added do not have it.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{bad_message_id} & int, PK    & Message id, numbered automatically \\
+  \tbl{received_at}    & timestamp  & Time received (UTC) \\
+  \tbl{topic}          & string(255), optional & Message (MQTT) topic \\
+  \tbl{payload}        & text       & Raw message \\
+  \tbl{reason}         & text       & Why it could not be stored \\
+  \tbl{exception}      & text, optional & Exception text \\
+  \bottomrule
+\end{tabularx}
+
+\subsection{Detector geometry tables}
+
+These tables are defined in \tbl{logdb.py} but not used by the logger, the
+dashboard or the DQM. The CERN database does not have \tbl{supermodules} and
+\tbl{towers}; it describes the detector in its own tables \tbl{supermodule},
+\tbl{tower} and \tbl{crystal} (Section~\ref{sec:cern-tables}).
+
+\begin{description}[style=nextline]
+  \item[\tbl{supermodules}] One row per supermodule. Primary key is the
+    pair (\tbl{id}, \tbl{construction_id}).
+  \item[\tbl{towers}] Trigger towers, with \tbl{id_tower} as primary key.
+    \tbl{id_supermodule} is a foreign key to \tbl{supermodules.id};
+    \tbl{tower_in_sm}, \tbl{eta_sm} and \tbl{phi_sm} give the tower's
+    number and position in the supermodule.
+  \item[\tbl{sm_tower_mapping}] Lookup from a tower's number in the
+    supermodule (\tbl{tower_num_sm}, 1--70) to its position on a BCP board
+    (\tbl{bcp_num}, \tbl{tower_num_bcp}, 0--11). All three columns form the
+    primary key in \tbl{logdb.py}; at CERN it is \tbl{tower_num_sm} alone.
+\end{description}
+
+\subsection{Detector and configuration tables at CERN}\label{sec:cern-tables}
+
+Besides the logger tables, the CERN database holds the complete description of
+the detector, its readout electronics and their configuration. These tables are
+not defined in \tbl{logdb.py}; the logger does not use them. Table~\ref{tab:cern-tables}
+lists them; the numbers of rows are those of the database at the time of writing,
+taken with \tbl{scan_ecal_db.py} (\texttt{python3 scan\_ecal\_db.py -s} lists every
+table with its columns, keys and row count; without \texttt{-s} it also shows the
+newest rows).
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \caption{Detector, electronics and configuration tables of the CERN database.}
+  \label{tab:cern-tables}
+  \begin{tabularx}{\linewidth}{@{}l r >{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Table & Rows & Content \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Detector}} \\
+    \tbl{supermodule}  & 36     & \tbl{id_supermodule} 1--36, \tbl{construction_number} \\
+    \tbl{tower}        & 2520   & 70 towers per SM: \tbl{id_tower} $= 100\cdot\mathrm{SM} + $ \tbl{tower_in_sm};
+                                  \tbl{eta_sm}, \tbl{phi_sm} of the tower's first crystal \\
+    \tbl{crystal}      & 61\,200 & \tbl{id_crystal}, \tbl{eta_sm}, \tbl{phi_sm}, \tbl{id_tower},
+                                  \tbl{id_supermodule}, \tbl{electronic_channel} \\
+    \addlinespace
+    \multicolumn{3}{@{}l}{\emph{Electronics}} \\
+    \tbl{fe_board}, \tbl{lvr} & 2520 & one front-end board and one low-voltage regulator per tower \\
+    \tbl{vfe}          & 12\,600 & five VFE boards per tower (\tbl{numb_vfe_in_tower} 1--5) \\
+    \tbl{catia}, \tbl{dtu} & 61\,200 & one CATIA and one DTU channel per crystal (VFE, channel 1--5) \\
+    \tbl{adc}          & 122\,400 & two ADCs per crystal (\tbl{adc_type} 1, 2) \\
+    \tbl{lpgbt}, \tbl{sca_gbt}, \tbl{vtrx} & 10\,080, 2520, 2520 & lpGBTs (four per FE board), GBT-SCA and VTRx per FE board \\
+    \tbl{bcp}, \tbl{crate} & 216, 18 & BCP boards (12 per crate) and crates (two per rack) \\
+    \tbl{final_comp}   & 36     & crate, rack and BCP side (L/R) of each supermodule \\
+    \tbl{temporary_composition}, \tbl{setup_info} & 144, 4 & per test setup: tower, SM, crate, BCP (\tbl{id_bcp}) and BCP input of each tower \\
+    \tbl{bcp_errors}   & 6\,002\,100 & link error counters per BCP (\tbl{bcp} e.g.\ \texttt{BCP1}), tower (from 0) and channel (0--24) \\
+    \addlinespace
+    \multicolumn{3}{@{}l}{\emph{Configuration}} \\
+    \tbl{daq_configuration} & 69 & one set of DTU, CATIA, lpGBT, pedestal and ADC configurations; referenced by \tbl{run_keys.id_daq_config} \\
+    \tbl{*_info}, \tbl{*_defaults} & & tag and comment of each configuration; default register values \\
+    \tbl{pedestal_conf}, \tbl{pedestal_sets} & 1840, 1983 & per electronic channel: \tbl{vref}, \tbl{dac_hg}, \tbl{dac_lg}, digital pedestal corrections, gain-switch threshold correction \\
+    \tbl{adc_conf}, \tbl{adc_sets} & 125\,123, 2660 & per electronic channel: ADC configuration \\
+    \tbl{exception_info}, \tbl{exception_data} & 1, 1 & register values that differ from a configuration for single elements \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\paragraph{Electronic channel.} Every crystal has an \tbl{electronic_channel}
+\[
+  \mathrm{electronic\ channel} = 10^6\cdot\mathrm{SM} + 10^4\cdot\mathrm{tower}
+  + 100\cdot\mathrm{VFE} + \mathrm{channel},
+\]
+for example 36680505 is SM 36, tower 68, VFE 5, channel 5, the crystal at
+$i\eta = 85$, $i\phi = 20$. A VFE reads one $\eta$ row of a tower, and its five
+channels run along $\phi$. The order is not the same in every tower: in towers
+64 and 68 VFE 1 is the lowest $\eta$ row, in towers 56 and 60 the highest, and
+channel 1 alternates between the lowest and the highest $\phi$ from one row to
+the next. The crystal of a channel must therefore be looked up in
+\tbl{crystal}; it cannot be computed. The configuration tables
+(\tbl{pedestal_conf}, \tbl{adc_conf}) are keyed by the electronic channel.
+
+\subsection{DQM tables (prototype)}\label{sec:dqmtables}
+
+Defined in \tbl{dqm_tables.py}, kept separate so that \tbl{logdb.py} stays
+unchanged. Importing the module and calling
+\texttt{Base.metadata.create\_all(engine)} creates them next to the logger
+tables. They exist only in databases where the DQM analysis has been run.
+Figure~\ref{fig:erd-dqm} shows them with the logger tables.
+
+\tblhead{ecal_channel_status}
+Known problematic channels. They are drawn dark red in the quality map and do
+not make a run BAD.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{id}      & int, PK        & Numbered automatically \\
+  \tbl{sm}      & string(255)    & Supermodule; free text, matched to \tbl{run_info.sm} \\
+  \tbl{xtal}    & int            & Crystal index 0--1699 (Section~\ref{sec:geom}) \\
+  \tbl{status}  & string(45)     & Problem, e.g.\ \texttt{dead}, \texttt{noisy} \\
+  \tbl{comment} & text, optional & Comment \\
+  \tbl{since}   & timestamp      & Known since \\
+  \bottomrule
+\end{tabularx}
+
+\tblhead{ecal_dqm_results}
+One row per analysed run.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{run_number}   & int, PK, FK  & Run, points to \tbl{run_info} \\
+  \tbl{run_type}     & string(45)   & Run type, e.g.\ \texttt{pedestal} \\
+  \tbl{verdict}      & string(10)   & GOOD or BAD \\
+  \tbl{n_bad}        & int          & Bad channels that are not known ones \\
+  \tbl{n_known}      & int          & Known problematic channels \\
+  \tbl{summary_file} & string(255)  & Summary file name inside the DQM folder (plot data) \\
+  \tbl{analysed_at}  & timestamp    & Time of the analysis (local time) \\
+  \bottomrule
+\end{tabularx}
+
+\tblhead{ecal_dqm_bad_channels}
+One row per failed check: a crystal, gain and quantity outside its range.
+Known channels are also listed, with \tbl{known} set; a known channel that
+passed every check gets one row with gain and quantity ``--'' and reason
+\texttt{known: <status>}.
+
+\noindent\begin{tabularx}{\textwidth}{llX}
+  \toprule
+  Column & Type & Description \\
+  \midrule
+  \tbl{id}         & int, PK     & Numbered automatically \\
+  \tbl{run_number} & int, FK     & Run, points to \tbl{run_info} \\
+  \tbl{xtal}       & int         & Crystal index \\
+  \tbl{tower}      & int         & Trigger tower 1--68 \\
+  \tbl{ieta}, \tbl{iphi} & int   & Crystal position, from 1 \\
+  \tbl{gain}       & string(10)  & \texttt{G1} or \texttt{G10} \\
+  \tbl{quantity}   & string(45)  & Quantity checked, e.g.\ \texttt{mean}, \texttt{rms} \\
+  \tbl{value}      & float       & Measured value \\
+  \tbl{reason}     & string(255) & e.g.\ \texttt{above 3} \\
+  \tbl{known}      & bool        & Known problematic channel \\
+  \bottomrule
+\end{tabularx}
+
+% ====================================================================
+\section{From the BCP to the dashboard}\label{sec:chain}
+
+A test result travels through four stages before it is shown: the board
+control PC (BCP) sends it, the MQTT broker relays it, the logger checks and
+stores it, and the dashboard reads it from the database
+(Figure~\ref{fig:chain}). The BCP never talks to the logger or the database
+directly. Two other sources also write to the database: whatever creates the
+run rows before a run, and the DQM analysis for calibration runs.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      node distance=6mm and 8mm,
+      box/.style={draw, rounded corners=2pt, align=center, minimum width=52mm,
+                  minimum height=10mm, font=\small, fill=teal!8},
+      side/.style={draw, rounded corners=2pt, align=center, minimum width=30mm,
+                   minimum height=10mm, font=\small, fill=gray!8},
+      arr/.style={-{Stealth[length=2mm]}}]
+    \node[box] (bcp) {Board control PC (BCP)\\\footnotesize one JSON message per test};
+    \node[box, below=of bcp] (mqtt) {MQTT broker\\\footnotesize topic \texttt{runs/<run>/<test group>}};
+    \node[box, below=of mqtt] (log) {Logger (\texttt{logmsgHandler.py})\\\footnotesize check, store or reject};
+    \node[box, below=of log] (db) {Oracle database\\\footnotesize \texttt{int2r}, \texttt{ecal\_p2ug\_conf\_dev}};
+    \node[box, below=of db] (dash) {Dashboard (\texttt{dash\_display.py} + skin)\\\footnotesize reads on load, every 15\,s and on Refresh};
+    \node[side, left=of db] (setup) {Run setup\\\footnotesize \texttt{run\_info}, \texttt{run\_keys}};
+    \node[side, right=of db] (dqm) {DQM analysis\\\footnotesize calibration runs};
+    \draw[arr] (bcp) -- node[right, font=\footnotesize] {publish} (mqtt);
+    \draw[arr] (mqtt) -- node[right, font=\footnotesize] {deliver} (log);
+    \draw[arr] (log) -- node[right, font=\footnotesize] {write} (db);
+    \draw[arr] (db) -- node[right, font=\footnotesize] {read} (dash);
+    \draw[arr] (setup) -- (db);
+    \draw[arr] (dqm) -- (db);
+  \end{tikzpicture}
+  \caption{Path of a test result from the BCP to the dashboard.}
+  \label{fig:chain}
+\end{figure}
+
+\subsection{Before a run}
+
+The logger only reads three tables, so they must be filled before the first
+message of a run arrives:
+\begin{itemize}
+  \item \tbl{ecal_logger_tests}: one row for every test name the BCP can send;
+  \item \tbl{run_keys}: the run configuration (tag, test sequence, DAQ
+        configuration);
+  \item \tbl{run_info}: one row for the run, with its supermodule, location
+        and start time.
+\end{itemize}
+Which program creates the \tbl{run_info} row is not documented here. If the
+row is missing, every message of the run is rejected on Oracle.
+
+\subsection{BCP: sending the results}
+
+For each test the BCP publishes one JSON message on the topic
+\texttt{runs/<run number>/<test group>}, for example
+\texttt{runs/261/test\_tt}. The message has an \emph{envelope} describing the
+run and the test (\texttt{run\_number}, \texttt{test\_id}, \texttt{sm\_id},
+\texttt{location}, \texttt{msg\_id}, \texttt{towers}, \texttt{tgid},
+\texttt{timestamp}) and a list of \emph{results}, one item per function the
+test ran (Section~\ref{sec:message-storage}).
+
+\subsection{The MQTT broker}\label{sec:broker}
+
+MQTT is a publish/subscribe messaging system. The broker is a relay between
+the programs that send messages and those that receive them:
+\begin{description}[style=nextline]
+  \item[Publisher] sends a message to the broker, labelled with a
+    \emph{topic}. Here the BCP publishes on \texttt{runs/<run>/<test group>}.
+  \item[Subscriber] tells the broker which topics it wants. Here the logger
+    subscribes to \texttt{runs/\#} and \texttt{control/\#}.
+  \item[Broker] passes every message to each subscriber whose subscription
+    matches its topic.
+\end{description}
+
+\paragraph{Topics.} A topic is a sequence of levels separated by
+\texttt{/}. In a subscription, \texttt{\#} matches the current level and
+everything below it, so \texttt{runs/\#} receives the messages of every run
+and test group (\texttt{runs/261/test\_tt}, \texttt{runs/262/pedestal},
+\ldots); \texttt{+} matches exactly one level. What is published on
+\texttt{control/\#} is not documented here.
+
+\paragraph{Why a broker.}
+\begin{itemize}
+  \item The BCP needs only the broker's address. It does not need to know
+        whether one logger, several or none are listening.
+  \item Further programs, for example a live monitor or a second logger
+        writing to a test database, can subscribe to the same topics without
+        any change to the BCP.
+  \item The topic itself carries the run number and test group. The logger
+        keeps it with rejected messages (\tbl{ecal_logger_bad_messages.topic}),
+        so their origin can be traced.
+\end{itemize}
+
+\paragraph{What the broker does not do.} The broker is a relay, not a
+store. By default a message is delivered only to subscribers connected at the
+moment it is published. If the logger is stopped or reconnecting when the BCP
+publishes, the message is lost: it appears neither in
+\tbl{ecal_logger_entries} nor in \tbl{ecal_logger_bad_messages}. Whether
+messages survive a logger outage depends on settings that are not documented
+here:
+\begin{itemize}
+  \item the \emph{quality of service} (QoS) used by the BCP and the logger:
+        0 = at most once, 1 = at least once, 2 = exactly once;
+  \item whether the logger uses a \emph{persistent session}
+        (\texttt{clean\_session=False} and a fixed client id), so that the
+        broker keeps messages for it while it is away;
+  \item which broker is used (for example Mosquitto) and whether it saves
+        queued messages to disk.
+\end{itemize}
+With QoS~1 or 2 and a persistent session, the broker holds the messages and
+delivers them when the logger reconnects; with QoS~0 they are lost. A lost
+message shows in the dashboard as a missing test (INCOMPLETE), not as an
+error.
+
+\subsection{Logger: checking and storing}
+
+The logger puts each incoming message in a queue, and one worker thread
+handles the messages one at a time. For each message it parses the JSON,
+checks the envelope and the result items, looks up the test by name and
+writes one row per result item to \tbl{ecal_logger_entries}, committing all
+rows of the message together. If any step fails, nothing of the message is
+kept and the whole raw message goes to \tbl{ecal_logger_bad_messages} with
+the reason and the traceback. Section~\ref{sec:message-storage} describes
+these steps in detail.
+
+\subsection{The database}
+
+Only \texttt{run\_number}, \texttt{test\_id} and the three fields of each
+result item are stored. The other envelope fields (\texttt{msg\_id},
+\texttt{sm\_id}, \texttt{towers}, \texttt{location}, \texttt{tgid},
+\texttt{timestamp}) are used for the checks only and then discarded; in
+particular a stored result cannot be tied to its BCP board
+(Section~\ref{sec:issues}).
+
+Other programs write to the same database: the DQM analysis
+(\texttt{analyse\_and\_store}) writes \tbl{ecal_dqm_results} and
+\tbl{ecal_dqm_bad_channels} and a summary file in \tbl{dqm_data/}; the
+program that fills \tbl{bcp_errors} is not documented here.
+
+\subsection{Dashboard: reading and judging}
+
+The dashboard reads the database when the page is loaded, every 15\,s
+while it is open, and each time Refresh is pressed; the time of the last read
+is shown in the top bar. A test that finishes while the page is open
+therefore appears within 15\,s. The verdicts are not stored: the dashboard
+computes them on each read. \tbl{criteria.py} judges every entry by its
+\tbl{func_name}, the run matrix combines the functions of a test into one
+cell, and the run status follows from the cells and the end time
+(Section~\ref{sec:dash}). Supermodule, location and times come from
+\tbl{run_info}, not from the message.
+
+\subsection{Where the chain can break}
+
+\begin{itemize}
+  \item \textbf{Logger not connected:} messages published meanwhile may be
+        lost, depending on the MQTT settings (Section~\ref{sec:broker}).
+  \item \textbf{Run row missing:} every message of the run is rejected on
+        Oracle; on SQLite it is accepted, because foreign keys are not
+        checked there.
+  \item \textbf{One faulty result item:} the whole message is rejected,
+        including its valid items.
+  \item \textbf{Test name unknown or duplicated} in \tbl{ecal_logger_tests}:
+        every message for that test is rejected.
+  \item \textbf{Database unreachable:} even the bad-message record cannot be
+        saved; the message is only written to the log.
+  \item \textbf{No end time:} \tbl{run_info.endtime} is empty for all runs at
+        CERN, so the dashboard shows every run as RUNNING.
+\end{itemize}
+
+% ====================================================================
+\section{Storage of test messages in the database}
+\label{sec:message-storage}
+
+During a test run the board control PC (BCP) publishes one JSON message per test to the
+MQTT broker, on the topic \texttt{runs/<run number>/<test group>}
+(for example \texttt{runs/261/test\_tt}). The logger subscribes to \texttt{runs/\#} and
+\texttt{control/\#}, and its message handler (\texttt{LogMessageHandler} in
+\texttt{logmsgHandler.py}) checks each message and writes it to the Oracle database (schema
+\texttt{ecal\_p2ug\_conf\_dev} on \texttt{int2r}). This section describes how the elements of
+a message end up in the tables defined in \texttt{logdb.py}.
+
+Messages are handled one at a time by a worker thread (\texttt{processor\_thread}) that takes
+them from a queue. A queue item is either the raw payload or a pair (topic, payload); when only
+the payload is queued, the topic is not known and is not stored.
+
+\subsection{Message format}
+
+A message has an \emph{envelope}, which describes the run and the test, and a list of
+\emph{results}, one item for each function the test executed. A test can execute more than
+one function: \texttt{optimizepedestals}, for example, runs \texttt{calibrateadcs} followed
+by \texttt{optimize\_ped\_rogue}.
+
+\begin{lstlisting}[language=json,caption={Sample message of the \texttt{optimizepedestals} test (run 261).},label={lst:sample-message}]
+{
+  "location": "p5",
+  "msg_id": "BCP1",
+  "results": [
+    { "func_name": "calibrateadcs",
+      "result": { "1": "success" },
+      "timestamp": 1784729658 },
+    { "func_name": "optimize_ped_rogue",
+      "result": "DONE",
+      "timestamp": 1784729693 }
+  ],
+  "run_number": 261,
+  "sm_id": 1,
+  "test_id": "optimizepedestals",
+  "tgid": "test_tt",
+  "timestamp": 1784729653,
+  "towers": [ 1 ]
+}
+\end{lstlisting}
+
+The handler requires the message to be a JSON object with all nine envelope keys
+(\texttt{location}, \texttt{msg\_id}, \texttt{results}, \texttt{run\_number},
+\texttt{sm\_id}, \texttt{test\_id}, \texttt{tgid}, \texttt{timestamp}, \texttt{towers}),
+requires \texttt{results} to be a list, and requires each item of \texttt{results} to be an
+object with the keys \texttt{func\_name}, \texttt{result} and \texttt{timestamp}
+(\texttt{ENVELOPE\_KEYS} and \texttt{RESULT\_KEYS}). Extra keys are allowed and ignored. The
+types of the values are not checked.
+
+\subsection{Processing}
+
+Figure~\ref{fig:message-flow} shows the path of a message. The handler
+\begin{enumerate}
+  \item parses the payload as JSON;
+  \item checks the envelope: a JSON object, all envelope keys present, \texttt{results} a
+        list;
+  \item looks up the test in \texttt{ecal\_logger\_tests} by name, using
+        \texttt{test\_id}. Exactly one row must match: a test name that is not in the table is
+        an error, and so is a name that appears more than once
+        (Section~\ref{sec:dup-tests});
+  \item for every item in \texttt{results}, in order: checks its keys, passes it through the
+        handler registered for its \texttt{func\_name} (\texttt{get\_handler} in
+        \texttt{message\_handlers}), and adds one row to \texttt{ecal\_logger\_entries} from
+        the handler's output;
+  \item commits all rows of the message at once. The row of \texttt{run\_info} for
+        \texttt{run\_number} must already exist, since the \texttt{run\_number} column of the
+        entries is a foreign key to \texttt{run\_info}.
+\end{enumerate}
+If any of these steps fails, nothing is committed, so no entry of the message is kept: the whole
+message is written to \texttt{ecal\_logger\_bad\_messages} instead
+(Section~\ref{sec:bad-messages}).
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+      node distance=7mm and 2mm,
+      box/.style={draw, rounded corners=2pt, align=center, minimum width=38mm,
+                  minimum height=10mm, font=\small},
+      ref/.style={box, minimum width=30mm, fill=gray!8},
+      arr/.style={-{Stealth[length=2mm]}}]
+    \node[box] (msg) {MQTT message\\\footnotesize\texttt{runs/<run>/<test group>}};
+    \node[box, below=of msg] (h) {\texttt{LogMessageHandler}\\\footnotesize parse, check keys, find test};
+    \node[box, below left=of h, fill=red!6] (bad) {\texttt{ecal\_logger\_bad\_messages}\\\footnotesize whole message, on any error};
+    \node[box, below right=of h, fill=teal!8] (ent) {\texttt{ecal\_logger\_entries}\\\footnotesize one row per result item};
+    \node[ref, below left=8mm and -14mm of ent] (tests) {\texttt{ecal\_logger\_tests}};
+    \node[ref, below right=8mm and -14mm of ent] (run) {\texttt{run\_info}};
+    \draw[arr] (msg) -- (h);
+    \draw[arr] (h) -| node[pos=0.25, above, font=\footnotesize] {error} (bad);
+    \draw[arr] (h) -| node[pos=0.25, above, font=\footnotesize] {valid} (ent);
+    \draw[arr] (ent) -- node[left, font=\footnotesize] {\texttt{test\_id}} (tests);
+    \draw[arr] (ent) -- node[right, font=\footnotesize] {\texttt{run\_number}} (run);
+  \end{tikzpicture}
+  \caption{Path of a test message from the MQTT broker to the database tables.}
+  \label{fig:message-flow}
+\end{figure}
+
+\subsection{Mapping of message elements to table columns}
+
+Table~\ref{tab:mapping} lists where each element of a message is stored. Only
+\texttt{run\_number} and \texttt{test\_id} are taken from the envelope; the other envelope
+fields are used for the checks only and are not stored. The three fields of a result item are
+stored as returned by the item's function handler (\texttt{message\_handlers.py}). Handlers are
+registered by \texttt{func\_name} (exact, case-sensitive match) in \texttt{HANDLERS}; a function
+with no handler uses \texttt{\_generic\_handler}. At present every registered handler calls
+\texttt{\_generic\_handler}, which returns \texttt{func\_name}, \texttt{result} and
+\texttt{timestamp} unchanged, so the fields are stored as sent. A handler is the place to add
+function-specific processing later.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Where the elements of a test message are stored.}
+  \label{tab:mapping}
+  \begin{tabularx}{\linewidth}{@{}ll>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Message element & Column of \texttt{ecal\_logger\_entries} & Transformation \\
+    \midrule
+    \texttt{run\_number}             & \texttt{run\_number}     & copied; must exist in \texttt{run\_info} \\
+    \texttt{test\_id}                & \texttt{test\_id}        & test name replaced by \texttt{ecal\_logger\_tests.id} \\
+    \texttt{results[i].func\_name}   & \texttt{func\_name}      & copied \\
+    \texttt{results[i].result}       & \texttt{result}          & serialised with \texttt{json.dumps} and stored as text \\
+    \texttt{results[i].timestamp}    & \texttt{test\_timestamp} & copied; Unix time, seconds in the samples, unit not checked \\
+    ---                              & \texttt{entry\_id}       & generated by the database \\
+    \midrule
+    \texttt{location}, \texttt{msg\_id}, \texttt{sm\_id}, & \multicolumn{2}{l}{not stored} \\
+    \texttt{tgid}, \texttt{towers}, \texttt{timestamp}    & & \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+A message therefore becomes as many rows as it has items in \texttt{results}. The message in
+Listing~\ref{lst:sample-message} gives the two rows
+\begin{center}
+  \footnotesize
+  \begin{tabular}{@{}rllll@{}}
+    \toprule
+    \texttt{run\_number} & \texttt{test\_id} & \texttt{func\_name} & \texttt{test\_timestamp} & \texttt{result} \\
+    \midrule
+    261 & id(\texttt{optimizepedestals}) & \texttt{calibrateadcs}       & 1784729658 & \texttt{\{"1": "success"\}} \\
+    261 & id(\texttt{optimizepedestals}) & \texttt{optimize\_ped\_rogue} & 1784729693 & \texttt{"DONE"} \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+The supermodule, location and start and stop times of the run shown by the dashboard come from
+\texttt{run\_info}, not from the message.
+
+\subsection{Rows produced by the sample messages}
+
+Table~\ref{tab:sample-rows} shows the rows of \texttt{ecal\_logger\_entries} written for the
+six sample messages of run 261: six messages produce seven rows. The test name and the function
+name are different for \texttt{aligndtus} and \texttt{optimizepedestals}; quality criteria are
+therefore defined per function, while the dashboard groups the rows per test.
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \caption{Rows of \texttt{ecal\_logger\_entries} written for the sample messages of run 261
+           (results shortened).}
+  \label{tab:sample-rows}
+  \begin{tabularx}{\linewidth}{@{}llr>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Test (\texttt{test\_id}) & \texttt{func\_name} & \texttt{test\_timestamp} & \texttt{result} \\
+    \midrule
+    \texttt{configuremlpgbt}   & \texttt{configuremlpgbt}      & 1784729396 & \texttt{\{"1": \{"master\_chip\_id": "42faddc", ...\}\}} \\
+    \texttt{configureslpgbts}  & \texttt{configureslpgbts}     & 1784729431 & \texttt{\{"1": \{"lpgbts\_tclink\_status": ...\}\}} \\
+    \texttt{resetvfes}         & \texttt{resetvfes}            & 1784729444 & \texttt{\{"1": "success"\}} \\
+    \texttt{aligndtus}         & \texttt{getbitslips}          & 1784729629 & \texttt{\{"1": [3, 11, 19, 29, ...]\}} (25 values) \\
+    \texttt{optimizepedestals} & \texttt{calibrateadcs}        & 1784729658 & \texttt{\{"1": "success"\}} \\
+    \texttt{optimizepedestals} & \texttt{optimize\_ped\_rogue} & 1784729693 & \texttt{"DONE"} \\
+    \texttt{launchprbstest}    & \texttt{launchprbstest}       & 1784729747 & \texttt{\{"towers": \{"1": \{"links": \{"0": \{..., "errors": 0\}\}\}\}\}} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Most functions key their results by tower number, given as a string (\texttt{"1"}); whether
+this is the tower's number on the BCP board or in the supermodule is not yet confirmed
+(Section~\ref{sec:issues}).
+The exceptions are
+\texttt{launchprbstest}, which nests them under \texttt{"towers"}, and
+\texttt{optimize\_ped\_rogue}, which returns a single value with no tower.
+
+\subsection{Rejected messages}
+\label{sec:bad-messages}
+
+A message that cannot be stored is written whole to \texttt{ecal\_logger\_bad\_messages}
+(Table~\ref{tab:bad-messages}). This happens when the payload is not valid JSON, a required key
+is missing, \texttt{results} is not a list, a result item is not an object, the test name is
+not in \texttt{ecal\_logger\_tests}, a function handler fails, or the database refuses the rows
+(for example when the run is not in \texttt{run\_info}). A single faulty item in
+\texttt{results} rejects the other items of the same message as well.
+
+The reason is the exception type and text; invalid JSON is reported as
+\texttt{ValueError: Invalid JSON: \ldots}. \texttt{received\_at} is set by the handler to the
+current UTC time. If the bad message itself cannot be stored, for example because the database
+is unreachable, it is only written to the log and is lost.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Columns of \texttt{ecal\_logger\_bad\_messages}.}
+  \label{tab:bad-messages}
+  \begin{tabularx}{\linewidth}{@{}lX@{}}
+    \toprule
+    Column & Content \\
+    \midrule
+    \texttt{bad\_message\_id} & generated by the database \\
+    \texttt{received\_at}     & time the message was received (UTC) \\
+    \texttt{topic}            & MQTT topic, e.g.\ \texttt{runs/261/test\_tt}; empty if not queued with the payload \\
+    \texttt{payload}          & the raw message text \\
+    \texttt{reason}           & exception type and message, e.g.\ \texttt{ValueError: Unknown test\_id: getbitslips} \\
+    \texttt{exception}        & full Python traceback \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Tables not written by the logger}
+
+The logger only reads the tables below; they must be filled before the messages of a run
+arrive.
+\begin{itemize}
+  \item \texttt{ecal\_logger\_tests}: one row (\texttt{id}, \texttt{name},
+        \texttt{description}) for every test name the BCP can send.
+  \item \texttt{run\_keys}: the run configuration (\texttt{tag}, e.g.\ \texttt{test\_tt},
+        test \texttt{sequence} and \texttt{id\_daq\_config}).
+  \item \texttt{run\_info}: one row per run with its \texttt{run\_key\_id}, supermodule,
+        location, start time and end time (the end time may be empty,
+        Section~\ref{sec:schema-differences}).
+\end{itemize}
+
+\subsection{Differences between \texttt{logdb.py} and the database at CERN}
+\label{sec:schema-differences}
+
+The table definitions in \texttt{logdb.py} and the tables of the CERN database
+(\texttt{ecal\_p2ug\_conf\_dev} on \texttt{int2r}) differ in the points listed in
+Table~\ref{tab:schema-differences}. None of them affects the storage of test messages, but a
+database created from \texttt{logdb.py} (for example a local SQLite copy for tests) does not
+behave exactly like the CERN one.
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \caption{Differences between the definitions in \texttt{logdb.py} and the CERN database.}
+  \label{tab:schema-differences}
+  \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.25\linewidth}
+                                   >{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    Item & \texttt{logdb.py} & CERN database \\
+    \midrule
+    Primary key of \texttt{sm\_tower\_mapping}
+      & composite: \texttt{tower\_num\_sm}, \texttt{tower\_num\_bcp}, \texttt{bcp\_num}
+      & \texttt{tower\_num\_sm} only \\
+    \addlinespace
+    Foreign key \texttt{run\_info.run\_key\_id}
+      & references \texttt{run\_keys.run\_key\_id}
+      & no foreign key \\
+    \addlinespace
+    Foreign key \texttt{run\_keys.id\_daq\_config}
+      & no foreign key
+      & references \texttt{id\_daq\_config} of table \texttt{daq\_configuration} (not defined in
+        \texttt{logdb.py}) \\
+    \addlinespace
+    \texttt{run\_info.endtime}
+      & \texttt{NOT NULL}
+      & nullable; currently empty for all runs \\
+    \addlinespace
+    Integer columns of \texttt{run\_info} and \texttt{run\_keys}
+      & \texttt{INTEGER}
+      & \texttt{NUMBER} \\
+    \addlinespace
+    \texttt{run\_keys.sequence}
+      & \texttt{Text} (\texttt{CLOB})
+      & \texttt{VARCHAR(4000)} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The type differences are harmless. The integer columns hold the same values, and a test
+sequence is far shorter than 4000 characters. Because \texttt{endtime} is
+\texttt{NOT NULL} in \texttt{logdb.py}, a database created from it cannot hold a run without
+an end time, which is the normal case in the CERN database.
+
+% ====================================================================
+\section{Dashboard}\label{sec:dash}
+
+The dashboard is a read-only Dash web application that shows the contents of
+the database. It is split into a base and skins:
+\begin{itemize}
+  \item \tbl{dash_display.py}, the base: command-line options, database
+        connection, data loading, criteria, grid columns, details views and
+        the callbacks every skin shares. It has no page layout and no style;
+        run on its own, it only lists the skins.
+  \item \tbl{dash_display_indigo.py}, \emph{Indigo}: the standard skin
+        (formerly \tbl{dash_display_v2.py}), described in this section.
+  \item \tbl{dash_display_drawer.py}: the details in a side drawer, with
+        the same look as Indigo (Section~\ref{sec:ui}).
+  \item \tbl{dash_display_lcars.py}: an LCARS-style skin.
+\end{itemize}
+A skin imports only the base, never another skin, so each can be changed or
+removed on its own. It has its own style and layout and calls
+\texttt{use\_skin(css, layout)}; a skin that wants the dark/light button calls
+\texttt{theme\_button()}, whose callback is in the base. The layout must contain
+every component id the shared callbacks use; the base's docstring lists them.
+All skins take the same options:
+\begin{lstlisting}
+python3 dash_display_indigo.py                         # fake_test.db next to the scripts (default)
+python3 dash_display_indigo.py -f my.db                # another SQLite file
+python3 dash_display_indigo.py -o                      # Oracle (password from ECAL_DB_PASSWORD or prompt)
+python3 dash_display_indigo.py -f fake_test.db -p 8060 # other port (default 8050)
+python3 dash_display_indigo.py -f my.db --dqm-dir dqm_data  # folder with the DQM summary files
+\end{lstlisting}
+
+\subsection{Tables read}
+\begin{itemize}
+  \item \tbl{run_info}, \tbl{run_keys} (run type from \tbl{tag})
+  \item \tbl{ecal_logger_entries}, \tbl{ecal_logger_tests}
+  \item \tbl{ecal_logger_bad_messages}, if present
+  \item \tbl{ecal_dqm_results}, \tbl{ecal_dqm_bad_channels}, if present
+\end{itemize}
+It never writes to the database and does not use the geometry tables.
+
+\subsection{Layout}
+\begin{itemize}
+  \item Top bar, which stays at the top when the page scrolls: data source,
+        last update time with a green ``live'' dot, dark/light mode button and
+        a Refresh button. The data is also reloaded every 15\,s
+        (\texttt{AUTO\_REFRESH\_S}); a thin bar along the bottom edge of the top
+        bar fills up until the next reload. Refresh reloads at once and starts
+        the 15\,s again. The theme follows the system setting until the button
+        is used; that choice is then remembered by the browser.
+  \item Summary tiles: runs, good runs, bad runs, running/incomplete, latest
+        run, bad messages. They count test and calibration runs together.
+  \item \textbf{Test runs} tab: run matrix, details panel and bad-messages
+        grid.
+  \item \textbf{Calibration runs} tab (titled after the DQM run types, e.g.\
+        ``Pedestal runs''): run table and DQM panel
+        (Section~\ref{sec:dqmview}).
+\end{itemize}
+Figure~\ref{fig:dash-matrix} shows the page with the run matrix.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{dash_v2_matrix.png}
+  \caption{Indigo skin, Test runs tab: top bar, summary tiles and the run matrix
+           (fake data). All test columns fit the window; times are shown short.}
+  \label{fig:dash-matrix}
+\end{figure}
+
+\subsection{Run matrix}
+One row per test run, with run number, run status, run type, supermodule,
+start, stop and duration, followed by one column per test, in the order of
+\texttt{MATRIX\_TESTS}:
+\begin{center}
+\texttt{configuremlpgbt}, \texttt{configureslpgbts}, \texttt{resetvfes},
+\texttt{aligndtus},\\ \texttt{optimizevrefs}, \texttt{optimizepedestals},
+\texttt{launchprbstest}.
+\end{center}
+An entry belongs to a
+column by its test name, or by its \tbl{func_name} if the test name is not a
+column.
+
+\medskip\noindent
+The column headers show short names, set in \texttt{TEST\_LABELS}; the header
+tooltip gives a longer description and the real test name. Matching, criteria
+and the database keep the real names.
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+  \toprule
+  Test & Header & Tooltip \\
+  \midrule
+  \texttt{configuremlpgbt}   & Master lpGBT & Configure master lpGBT \\
+  \texttt{configureslpgbts}  & Slave lpGBTs & Configure slave lpGBTs \\
+  \texttt{resetvfes}         & VFE reset    & Reset VFEs \\
+  \texttt{aligndtus}         & DTU align    & Align DTUs (bit slips) \\
+  \texttt{optimizevrefs}     & Vref tuning  & Optimise VFE reference voltages \\
+  \texttt{optimizepedestals} & Pedestals    & Calibrate ADCs and optimise pedestals \\
+  \texttt{launchprbstest}    & PRBS test    & PRBS link test \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\medskip\noindent
+A cell combines the latest entry of every function of that test:
+
+\begin{description}[style=nextline]
+  \item[BAD] any function is BAD by its check;
+  \item[GOOD] every function is GOOD;
+  \item[DONE] the test ran, but some function has no criterion yet;
+  \item[(empty)] the test did not run.
+\end{description}
+A test run more than once shows the count (e.g.\ ``GOOD $\times$2''); the
+tooltip gives the latest result of each function.
+
+\medskip\noindent
+The columns are kept narrow so that the whole matrix fits a 1440\,px wide
+window without scrolling sideways. Start and stop are shown short
+(``04 Dec 11:56''); the full time stamp is in the tooltip and is still used
+for sorting and search. The calibration-run table uses the same run columns
+(\texttt{RUN\_COLUMNS} in the base).
+
+\medskip\noindent
+The run status is BAD if any cell is BAD; otherwise RUNNING if the run has
+no end time, INCOMPLETE if a test is missing, GOOD if every cell is GOOD,
+and DONE otherwise.
+
+\medskip\noindent
+Clicking a test cell shows every entry of that test in the run, newest first:
+a table of the checked rows (per link for PRBS, otherwise per tower and item),
+or the raw result if the function has no check. Clicking any other cell shows
+all entries of the run, including tests that are not matrix columns. A
+quick-search box filters the matrix. Figure~\ref{fig:dash-details} shows the details
+of a failed entry.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{dash_v2_details.png}
+  \caption{Indigo skin: details of a BAD \texttt{configuremlpgbt} entry below
+           the matrix (the chip id is empty), followed by the bad-messages grid.}
+  \label{fig:dash-details}
+\end{figure}
+
+\subsection{Result checks}
+\tbl{criteria.py} turns the parsed \tbl{result} of an entry into a verdict.
+Checks are registered by \tbl{func_name} (lower case) in its
+\texttt{CHECKS} table; each returns the verdict, a one-line summary and
+rows for the details table. The criteria were given by the electronics
+experts, except for \texttt{optimizevrefs}, which is a placeholder. An entry is
+BAD as soon as one tower fails; the summary lists the bad towers.
+
+\begin{description}[style=nextline]
+  \item[\texttt{configuremlpgbt}] Per tower: \texttt{master\_chip\_id} a
+    hexadecimal string that is not empty and not 0 (length not known),
+    \texttt{master\_pusm\_status} equal to 19, and
+    \texttt{master\_tclink\_status} exactly \texttt{TCLink status: 15,}.
+  \item[\texttt{configureslpgbts}] Per tower: for each slave 1--3,
+    \texttt{slave<n>\_chip\_id} a hexadecimal string that is not empty and
+    not 0, and \texttt{slave<n>\_status} equal to 19; the link status
+    \texttt{lpgbts\_tclink\_status} must be exactly
+    \texttt{TCLink status: 15,14,14,14,}.
+  \item[\texttt{resetvfes}, \texttt{calibrateadcs}] Per tower:
+    \texttt{success} is the only value written at the moment; anything else
+    is an error.
+  \item[\texttt{optimize\_ped\_rogue}] Per tower: \texttt{DONE} is the only
+    value written at the moment; anything else is an error.
+  \item[\texttt{getbitslips} (\texttt{aligndtus})] Per tower a list of 25
+    integers from 0 to 32. Two values are reported with their meaning:
+    $-1$, words not constant (PLL possibly not locked), and $-9$, words
+    constant but no bit alignment found. A wrong number of values is also an
+    error.
+  \item[\texttt{optimizevrefs}] \emph{Placeholder, no criterion given yet:}
+    per tower a list of 25 integers from 1 to 14; 0 or 15 (the ends of the
+    4-bit range), negative values or a wrong number of values are errors.
+  \item[\texttt{launchprbstest}] GOOD only if every tower has exactly links
+    0--3, each with an integer \texttt{errors} equal to 0. Missing,
+    unexpected or non-integer counts make the entry BAD, each with its own
+    note. The link end time (\texttt{endTime}, in ns) is shown.
+  \item[Other functions] The plain-text result is compared with lists of
+    words: \texttt{pass}, \texttt{ok}, \texttt{true}, \texttt{success},
+    \ldots\ give GOOD; \texttt{fail}, \texttt{error}, \texttt{false}, \ldots\
+    give BAD; anything else is DONE (ran, no criterion yet).
+\end{description}
+The limits (19, the TCLink strings, 25 values and the value ranges) are named
+constants at the top of the checks in \tbl{criteria.py}. A result that is not
+a per-tower object, for example the list \texttt{["DONE"]}, cannot be checked
+and is BAD.
+A checked result that cannot be read, or whose check raises an error, is BAD.
+
+\medskip\noindent
+To add a criterion: write a \texttt{check\_<test>(result)} function and
+register it in \texttt{CHECKS} under the test's \tbl{func_name}.
+
+\subsection{Interface development}\label{sec:ui}
+
+\paragraph{Visual update (Indigo skin).} The look was modernised
+without changing the data shown:
+\begin{itemize}
+  \item one accent colour (indigo), softer borders and a light shadow on the
+        cards, with matching colours in the dark theme;
+  \item the Inter font if it is installed, otherwise the system font, with
+        tabular numerals so that run numbers and times line up;
+  \item 8\,px rounded corners everywhere (CSS variable \texttt{--radius}),
+        more spacing and larger numbers in the summary tiles;
+  \item grid headers in muted text without column separators; pill-shaped
+        legend; focus ring on the search boxes; hover highlight in the
+        details tables; empty values shown as ``(empty)'';
+  \item the sticky top bar, live dot, automatic refresh and system theme
+        described under Layout.
+\end{itemize}
+The theme setting is split in two browser stores: \texttt{theme-pref} holds
+the user's choice (\texttt{auto}, \texttt{light} or \texttt{dark}) and is
+remembered, \texttt{theme-store} holds the theme in use and is read by the
+DQM plots.
+
+\paragraph{Refresh progress bar.} The automatic reload used to be invisible
+apart from the time in the top bar. Now a 2\,px bar in the accent colour runs
+along the bottom of the top bar and fills until the next reload; in the LCARS skin it is an
+orange bar in the side column. It is drawn by the browser (a CSS animation,
+restarted by a client-side callback on every reload), so it costs no server
+requests. Pressing Refresh also restarts the reload timer: the callback
+changes the interval of \texttt{dcc.Interval} by 1\,ms, which makes it start
+counting again, so the next automatic reload comes a full interval after the
+click. The bar is styled in the base (\texttt{REFRESH\_CSS}), so every skin
+has it; a skin only places \texttt{refresh\_bar()} in its layout and may
+restyle it. The interval was first 60\,s and is now 15\,s
+(\texttt{AUTO\_REFRESH\_S} in the base, which also sets the bar's duration and
+the tooltips).
+
+\paragraph{Base and skins.} The first version kept everything in one file,
+and the LCARS and drawer variants imported it and replaced its layout. The
+dashboard is now split so that the look is separate from the logic:
+\begin{itemize}
+  \item \tbl{dash_display.py} holds everything that does not depend on the
+        look: command-line options, database connection, data loading,
+        criteria, grid columns, the builders \texttt{grid()}, \texttt{card()},
+        \texttt{kpi()} and \texttt{refresh\_bar()}, the details views and the
+        shared callbacks (reload, details, search, progress bar). It has no
+        layout and no style.
+  \item A skin imports only the base, never another skin, so a skin can be
+        changed or deleted without breaking the others. What two skins share
+        goes into the base: the dark/light button is \texttt{theme\_button()},
+        a callback that only a skin which calls it registers (Indigo and the
+        drawer do; LCARS is always dark). The drawer's style started as a copy
+        of Indigo's.
+  \item A skin ends with \texttt{use\_skin(css, layout, title)}, which puts its
+        style, the refresh-bar style and the DQM panel's head into the page
+        template and sets the layout, and then \texttt{run()}. The layout must
+        contain every component id the shared callbacks use; the list is in
+        the base's docstring.
+  \item The default database is \tbl{fake_test.db} and the default DQM folder
+        \tbl{dqm_data/}, both next to the scripts, so a skin started with no
+        options works from any directory. A missing database file stops the
+        program with a message that lists the SQLite files found and how to
+        create the test database.
+\end{itemize}
+
+\paragraph{Side drawer (\tbl{dash_display_drawer.py}).} With the details panel
+below the matrix, every click needs scrolling down and back up. The drawer
+variant shows the details in a panel on the right instead:
+\begin{lstlisting}
+python3 dash_display_drawer.py -f fake_test.db
+\end{lstlisting}
+\begin{itemize}
+  \item Clicking a test cell opens the drawer with that test's entries;
+        clicking a run cell (run number, status, \ldots) shows the run
+        overview.
+  \item The drawer takes about 42\,\% of the width (at most 640\,px). The page
+        moves aside rather than being covered, and the grid scrolls so that
+        the clicked cell stays in view. On screens narrower than 1100\,px the
+        drawer covers the page instead.
+  \item Keys while the drawer is open: \textsf{Esc} or the close button closes it; \textsf{$\uparrow$}/\textsf{$\downarrow$} go to
+        the previous or next run in the same test;
+        \textsf{$\leftarrow$}/\textsf{$\rightarrow$} go to the previous or
+        next test in the same run. The selected cell in the matrix follows.
+  \item Each entry shows its verdict, the function, entry number and time,
+        and the summary. Failing rows come first; the GOOD rows are folded
+        (``N good row(s)''), or open when nothing failed. The raw result is
+        folded, with a copy button.
+  \item In the run overview the verdict of every matrix test can be clicked:
+        it opens that test's details, as a click on its matrix cell would
+        (the matrix moves to and selects that cell, and the arrow keys go on
+        from there). A \emph{Run overview} button in the drawer header goes
+        back to the whole run.
+  \item Verdicts, in the details, the run overview and the legend, are shown
+        as square tinted cells like the matrix cells, not as rounded pills.
+  \item A matrix cell dips slightly (to 96\,\%) while the mouse button is held,
+        as click feedback. Like the other animations it is off when the
+        system asks for reduced motion.
+  \item Bad messages get their own tab, so the Test runs tab holds only the
+        matrix, which fills the window height.
+\end{itemize}
+The file imports only the base. Its style starts as a copy of Indigo's, with
+the drawer rules added, so the two skins can change independently; the data
+loading, criteria and callbacks stay in the base. It
+replaces the base's \texttt{details\_view} and \texttt{run\_overview} with its
+own versions (the base's callback looks them up at call time) and adds two
+pieces of browser code: a callback that opens and closes the drawer, and a
+script that handles the keys and the clicks on the run-overview verdicts and
+the Run overview button. Both ``click'' the target matrix cell with
+\texttt{dash\_clientside.set\_props}, so every way of moving goes through the
+same callbacks.
+
+The DQM panel of the calibration-run tab is still shown below its table: its
+quality map and plots need more width than the drawer has.
+Figures~\ref{fig:dash-drawer} and~\ref{fig:dash-drawer-dark} show the drawer with a test
+entry and with a run overview.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{dash_drawer_test.png}
+  \caption{\tbl{dash_display_drawer.py}: a BAD PRBS entry in the drawer. The failing link is
+           listed first, the 11 good links and the raw result are folded. The matrix has moved
+           aside and scrolled to the PRBS column.}
+  \label{fig:dash-drawer}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{dash_drawer_run_dark.png}
+  \caption{\tbl{dash_display_drawer.py} in the dark theme: the overview of run 230, opened by
+           clicking its run number. Each verdict square opens that test's details.}
+  \label{fig:dash-drawer-dark}
+\end{figure}
+
+% ====================================================================
+\section{DQM for calibration runs (prototype)}\label{sec:dqm}
+
+The DQM judges calibration runs crystal by crystal. Only pedestal runs are
+defined so far; test pulse, laser and cosmic runs are planned. The geometry
+in \tbl{dqm_config.py} follows the CERN database; the run types, the limits and
+the number of bad channels allowed are placeholders to be confirmed.
+
+\subsection{Geometry}\label{sec:geom}
+The ECAL barrel (EB) is made of 61\,200 lead tungstate (PbWO$_4$) crystals
+in 36 supermodules (SMs). Eighteen SMs form a ring, and two rings are mounted
+back to back in the barrel part of the hadron calorimeter (HB). One additional
+spare supermodule, SM36, exists. Each crystal is read out by a pair of
+avalanche photodiodes (APDs) connected in parallel.
+
+One supermodule has $85 \times 20 = 1700$ crystals ($i\eta$ 1--85,
+$i\phi$ 1--20) in 68 trigger towers of $5 \times 5$ crystals
+($36 \times 1700 = 61\,200$). The crystals are grouped in four modules along
+$\eta$:
+
+\begin{center}
+\begin{tabular}{cccc}
+  \toprule
+  Module & $i\eta$ & Crystals & Towers \\
+  \midrule
+  1 & 1--25  & 500 & 20 \\
+  2 & 26--45 & 400 & 16 \\
+  3 & 46--65 & 400 & 16 \\
+  4 & 66--85 & 400 & 16 \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The module boundaries fall on tower boundaries, so every tower lies
+in one module.
+
+\paragraph{Numbering.} The DQM uses the numbering of the CERN database
+(tables \tbl{crystal} and \tbl{tower}, Section~\ref{sec:cern-tables}).
+Crystals are numbered along $\eta$ first, then along $\phi$; towers along $\phi$
+first, then along $\eta$:
+\begin{align*}
+  \text{crystal in SM} &= (i\phi - 1)\cdot 85 + i\eta \in [1, 1700],\\
+  \text{\tbl{id_crystal}} &= (\mathrm{SM} - 1)\cdot 1700 + \text{crystal in SM},\\
+  \text{tower in SM} &= \left\lfloor\frac{i\eta - 1}{5}\right\rfloor\cdot 4
+     + \left\lfloor\frac{i\phi - 1}{5}\right\rfloor + 1 \in [1, 68],\\
+  \text{\tbl{id_tower}} &= 100\cdot\mathrm{SM} + \text{tower in SM}.
+\end{align*}
+Inside the DQM a crystal is identified by its index
+$\mathrm{xtal} = \text{crystal in SM} - 1 \in [0, 1699]$, which is also its
+position in the per-crystal value lists and the number stored in the DQM
+tables. The crystal view of the dashboard also shows the database
+\tbl{id_crystal}. The formulas agree with the rows of the CERN database that
+were checked.
+
+The CERN database has 70 towers per supermodule. Towers 69 and 70 lie at
+$\eta_{\mathrm{SM}} = 86$, beyond the last crystal row: they have a front-end
+board, a low-voltage regulator and five VFEs, but no crystals. The DQM maps show
+only the 68 crystal towers; test results can still refer to towers 69 and 70.
+
+\subsection{Run types and limits}
+A run type is the \tbl{run_keys.tag} of the run. For each it lists the
+per-crystal quantities and, per gain, the allowed range in ADC counts:
+
+\begin{center}
+\begin{tabular}{llcc}
+  \toprule
+  Run type & Quantity & G1 & G10 \\
+  \midrule
+  \texttt{pedestal} & mean & 10--30 & 10--30 \\
+                    & RMS  & 0--2   & 0--3 \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+A crystal is bad if any quantity in any gain is outside its range. A run is
+BAD if it has more bad channels that are not known ones than
+\texttt{MAX\_NEW\_BAD\_CHANNELS} (currently 0).
+
+\subsection{Analysis}
+The real job will first compute the per-crystal values from raw data (for a
+pedestal run: mean and RMS over the 16 samples, per gain). Everything after
+that is in \tbl{dqm_analysis.py} and is the same for every run type:
+\begin{lstlisting}
+values = {'mean': {'G1': [...1700], 'G10': [...]}, 'rms': {...}}
+analyse_and_store(session, run_number, 'pedestal', sm, values, known)
+\end{lstlisting}
+where \texttt{known} maps crystal index to status for the supermodule's known
+problematic channels. The function
+\begin{enumerate}[nosep]
+  \item gives each crystal a quality: GOOD (0), BAD (1) or KNOWN (2);
+  \item writes a summary file \texttt{run\_<run>\_<type>.json} into the DQM
+        folder (\tbl{dqm_data} by default) with geometry, limits, all values,
+        qualities and known channels;
+  \item replaces the run's rows in \tbl{ecal_dqm_results} and
+        \tbl{ecal_dqm_bad_channels}.
+\end{enumerate}
+Running it again for the same run replaces the previous result.
+
+\subsection{Dashboard view}\label{sec:dqmview}
+The calibration-run tab lists each run with its verdict, bad and known
+channel counts and the number of new bad channels per quantity and gain. A
+run that has not been analysed shows RUNNING or INCOMPLETE. Clicking an
+analysed run opens the DQM panel (\tbl{dqm_view.py}):
+\begin{itemize}
+  \item quality map in $i\eta \times i\phi$ (green good, red bad, dark red
+        known); clicking a crystal shows all its values;
+  \item bad-channel table;
+  \item for each quantity and gain, the 1D distribution over crystals and
+        the 2D $\eta$--$\phi$ map, drawn with JSROOT.
+\end{itemize}
+Figure~\ref{fig:dash-dqm} shows the panel for a pedestal run with one shifted VFE.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{dash_v2_dqm.png}
+  \caption{DQM panel for pedestal run 245 (fake data): quality map, bad-channel table and the
+           JSROOT plots per quantity and gain. The shifted VFE shows as five red crystals at
+           $i\eta = 45$, $i\phi = 11$--15; dark red crystals are known problems.}
+  \label{fig:dash-dqm}
+\end{figure}
+
+The plot data is the run's summary file, served at
+\texttt{/dqm/<run>/summary.json}. JSROOT is loaded by the browser from
+\texttt{root.cern}; set \texttt{ECAL\_JSROOT\_URL} to use a local copy.
+
+% ====================================================================
+\section{Test data}\label{sec:fake}
+
+Two scripts fill a SQLite database with fake data for testing the dashboard
+locally. They use the real table definitions and store results the way the
+logger does. Result formats follow the real BCP messages in
+\tbl{sample_messages/}; values are random.
+\begin{lstlisting}
+python3 make_fake_db.py                         # -> fake_test.db, 40 test runs
+python3 make_fake_db.py -o my.db -n 100 -s 7    # file, number of runs, seed
+python3 make_fake_pedestal.py -f fake_test.db   # + 12 pedestal runs, dqm_data/*.json
+python3 dash_display_indigo.py -f fake_test.db
+\end{lstlisting}
+
+\begin{description}[style=nextline]
+  \item[\tbl{make_fake_db.py}] Recreates the file with the seven tests, one
+    run key (\texttt{test\_tt}) and test runs on random supermodules at
+    \texttt{p5} or \texttt{904}. About 10\,\% of runs stop early, 25\,\% have
+    one failing function and 10\,\% repeat a test. It also adds bad messages.
+    Good results follow the criteria of Section~\ref{sec:dash}; the failure
+    values (which field breaks and to what) are invented, since no real
+    failed message has been seen yet.
+  \item[\tbl{make_fake_pedestal.py}] Adds pedestal runs on supermodules 1--3
+    after the existing runs, with a few known dead or noisy channels per
+    supermodule. Runs get random problems (a noisy crystal, a noisy tower, a
+    shifted VFE, i.e.\ five crystals along $\phi$, a newly dead crystal) or none, and are analysed with
+    \tbl{dqm_analysis}. Options: \texttt{-f} database, \texttt{-n} runs,
+    \texttt{-s} seed.
+\end{description}
+The same seed always gives the same database. Its schema is drawn in
+Figure~\ref{fig:erd-dqm}.
+
+% ====================================================================
+\section{Known issues}\label{sec:issues}
+
+\subsection{Schema (\texttt{logdb})}
+\begin{itemize}
+  \item \tbl{towers.id_supermodule} points to \tbl{supermodules.id} only,
+        but the primary key of \tbl{supermodules} is (\tbl{id},
+        \tbl{construction_id}). Oracle refuses this foreign key.
+  \item \texttt{Test.run} is declared as a single entry but one test has
+        many entries; it should be a list (\texttt{List["Entry"]}).
+  \item \tbl{run_info.sm} and \tbl{location} are free text, so runs
+        cannot be grouped reliably by supermodule or location. The DQM
+        matches known channels by the same free text.
+  \item \tbl{logdb.py} does not match the CERN database
+        (Section~\ref{sec:schema-differences}). In particular the end time
+        of a run (\tbl{run_info.endtime}) is required in \tbl{logdb.py}, but
+        at CERN it may be empty and currently is empty for all runs. A local copy made
+        from \tbl{logdb.py} therefore cannot hold a run without an end time,
+        and the dashboard's RUNNING status can only be tested against the CERN
+        database.
+  \item \tbl{id_daq_config} is stored in both \tbl{run_keys} and
+        \tbl{run_info}.
+  \item The default of \tbl{received_at} is \texttt{datetime.utcnow}
+        (deprecated since Python 3.12). The logger does not rely on it: it
+        sets the time itself, in UTC. The dashboard shows test times and
+        \tbl{analysed_at} in local time.
+  \item \tbl{ecal_logger_tests.name} is not unique. If two tests have the
+        same name, every message for that test is rejected; see
+        Section~\ref{sec:dup-tests}.
+\end{itemize}
+
+\subsubsection*{Duplicate test names}\label{sec:dup-tests}
+
+\paragraph{How the logger finds the test.} A message names its test, e.g.\
+\texttt{"test\_id": "resetvfes"}, but a row of \tbl{ecal_logger_entries} stores the
+numeric \tbl{id} of the test. \texttt{LogMessageHandler} therefore looks the name up in
+\tbl{ecal_logger_tests}, essentially with
+\begin{lstlisting}
+test = session.execute(select(Test).where(Test.name == message['test_id'])).scalar_one_or_none()
+\end{lstlisting}
+\texttt{scalar\_one\_or\_none()} (SQLAlchemy) accepts at most one matching row:
+
+\begin{center}
+\begin{tabularx}{0.9\textwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+  \toprule
+  Rows with that name & Result \\
+  \midrule
+  0          & returns \texttt{None}; the logger raises \texttt{ValueError: Unknown test\_id: \ldots} \\
+  1          & returns the test; the entries are stored with its \tbl{id} \\
+  2 or more  & raises \texttt{MultipleResultsFound} (``Multiple rows were found when one or none was
+               required'') \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+Both errors are caught by the handler: nothing of the message is committed, and the whole
+message is written to \tbl{ecal_logger_bad_messages} with the exception as \tbl{reason}
+(Section~\ref{sec:bad-messages}).
+
+\paragraph{Why it can happen.} In \tbl{logdb.py} and in the database at CERN only \tbl{id},
+the primary key, is unique. \tbl{name} is a plain text column without a \texttt{UNIQUE}
+constraint, so nothing stops a second row with the same name, for example when a test is
+registered again with a new description:
+
+\begin{center}
+\begin{tabular}{@{}rll@{}}
+  \toprule
+  \tbl{id} & \tbl{name} & \tbl{description} \\
+  \midrule
+  3 & \texttt{resetvfes} & Reset the VFEs \\
+  9 & \texttt{resetvfes} & Reset VFEs (new firmware) \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Consequences.}
+\begin{itemize}
+  \item From the moment the duplicate exists, \emph{every} message for that test is rejected,
+        not just some. Messages for other tests are not affected.
+  \item No row reaches \tbl{ecal_logger_entries}, so in the dashboard the test's column stays
+        empty for every new run, and runs show INCOMPLETE.
+  \item The only trace is in \tbl{ecal_logger_bad_messages}, with reason
+        \texttt{MultipleResultsFound}. The results can be recovered from there once the
+        duplicate is removed, but the logger does not do this by itself.
+  \item A duplicate name has the same effect on any other code that looks a test up by name.
+\end{itemize}
+
+\paragraph{Status.} This is a possible failure, not a current one: in the scan of the CERN
+database every test name appears once.
+
+\paragraph{Fixes.}
+\begin{itemize}
+  \item \textbf{Preferred:} make the name unique in the database, so that a duplicate is
+        refused when someone tries to insert it:
+\begin{lstlisting}
+ALTER TABLE ecal_logger_tests ADD CONSTRAINT ecal_logger_tests_name_uk UNIQUE (name);
+\end{lstlisting}
+        and in \tbl{logdb.py}: \texttt{name = mapped\_column(String(maxName), unique=True)}.
+        Existing duplicates must be removed first, otherwise the statement fails.
+  \item \textbf{Or in the logger:} take the matching row with the lowest \tbl{id}
+        (\texttt{order\_by(Test.id)} and \texttt{.scalars().first()}). Messages are then
+        stored, but the duplicate stays unnoticed, and entries of one test are spread over
+        whichever \tbl{id} the query returns.
+\end{itemize}
+
+\subsection{Logger (\texttt{logmsgHandler.py}, \texttt{message\_handlers.py})}
+\begin{itemize}
+  \item On SQLite the logger does not set \texttt{PRAGMA foreign\_keys=ON},
+        so entries for a run missing from \tbl{run_info} are accepted there.
+        Oracle rejects them.
+  \item The types of the message values are not checked; for example a
+        non-integer \texttt{timestamp} is accepted by SQLite.
+  \item A message whose bad-message record cannot be stored is lost (it is
+        only logged).
+  \item The MQTT delivery settings (QoS, persistent session, broker
+        persistence) are not documented. Messages published while the
+        logger is not connected may be lost without any record
+        (Section~\ref{sec:broker}).
+  \item \texttt{message\_handlers.py} registers a handler for
+        \texttt{configureslpgbt} (singular), a name no sample message uses; the
+        function is \texttt{configureslpgbts}, since there are several slave lpGBTs
+        and one master. No harm today, since \texttt{configureslpgbts} falls back to
+        the generic handler, which does the same.
+  \item \textbf{Open:} it is not yet confirmed whether the tower numbers in a
+        result (e.g.\ \texttt{"1"}) are counted per BCP board
+        (\tbl{tower_num_bcp}, from 0) or per supermodule (\tbl{tower_in_sm},
+        from 1). The sample messages use only tower \texttt{"1"}, which fits
+        both. Per-board numbering is likely: the system has such a numbering
+        (\tbl{sm_tower_mapping}), and \tbl{bcp_errors}, which is written from
+        the BCP side, uses it (\tbl{bcp} \texttt{BCP1}, towers from 0,
+        channels 0--24). A result with tower \texttt{"0"} would settle it.
+
+        If the numbering is per board, finding the supermodule tower through
+        \tbl{sm_tower_mapping} also needs the board number (\tbl{bcp_num}),
+        which a message carries only in \texttt{msg\_id} (e.g.\
+        \texttt{BCP1}). The logger does not store \texttt{msg\_id}, so a
+        stored result could then not be assigned to a supermodule tower.
+        Two tables could translate a BCP tower
+        to a supermodule tower: \tbl{sm_tower_mapping}, with a board number
+        (\tbl{bcp_num}) that appears to count the six boards of a supermodule,
+        and \tbl{temporary_composition}, with the global BCP id
+        (\tbl{id_bcp}, 1--216) and its input number per test setup. Which of the
+        two the number in \texttt{msg\_id} refers to is still to be confirmed.
+\end{itemize}
+
+\subsection{DQM (prototype)}
+\begin{itemize}
+  \item Limits and the bad-channel allowance are placeholders.
+  \item The geometry is computed from formulas in \tbl{dqm_config.py} that
+        agree with the CERN \tbl{crystal} and \tbl{tower} tables; it is not
+        read from them.
+  \item The per-crystal values are not yet computed from raw data; only the
+        fake pedestal script produces them.
+  \item Plot data lives in files outside the database; a database copied
+        without the DQM folder shows results but no plots.
+  \item JSROOT is loaded from the internet unless \texttt{ECAL\_JSROOT\_URL}
+        points to a local copy.
+\end{itemize}
+
+\subsection{Dashboard}
+\begin{itemize}
+  \item A single database session is shared by all requests; it is not
+        thread-safe and stays broken after one failed query.
+  \item \texttt{connect\_args=\{'autocommit': True\}} requires Python 3.12
+        or newer.
+  \item The test of each entry is loaded with its own query (N+1 queries);
+        slow on Oracle.
+  \item All entries, including raw results, are sent to the browser on
+        every refresh, that is every 15\,s for each open page. With many runs
+        or many open pages this load on the database and the network grows;
+        raise \texttt{AUTO\_REFRESH\_S} if it becomes a problem.
+  \item A run without an end time is shown as RUNNING (unless a test is
+        BAD) and has no duration. Since \tbl{endtime} is empty for all runs
+        at CERN, every run there currently shows RUNNING, never GOOD, DONE or
+        INCOMPLETE.
+  \item The skins run on Flask's development server (the ``do not use it in
+        a production deployment'' warning at start-up) with Dash's debug mode
+        on. That is fine on a local machine, as the server listens only on
+        \texttt{127.0.0.1}. To serve the dashboard to other machines it should
+        run under a production server (e.g.\ \texttt{gunicorn} with
+        \texttt{dashApp.server}) without debug mode. The options are read
+        from the command line when the base is imported, so this would first
+        need them to be readable from environment variables.
+  \item The drawer skin has its own copy of Indigo's style: a style fix
+        wanted in both has to be made in both files.
+\end{itemize}
+
+% ====================================================================
+% Further work: add new sections below.
+
+\end{document}

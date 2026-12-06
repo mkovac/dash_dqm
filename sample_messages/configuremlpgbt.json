@@ -1,0 +1,25 @@
+{
+   "location":"p5",
+   "msg_id":"BCP1",
+   "results":[
+      {
+         "func_name":"configuremlpgbt",
+         "result":{
+            "1":{
+               "master_chip_id":"42faddc",
+               "master_pusm_status":19,
+               "master_tclink_status":"TCLink status: 15,"
+            }
+         },
+         "timestamp":1784729396
+      }
+   ],
+   "run_number":261,
+   "sm_id":1,
+   "test_id":"configuremlpgbt",
+   "tgid":"test_tt",
+   "timestamp":1784729395,
+   "towers":[
+      1
+   ]
+}
